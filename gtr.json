@@ -1,0 +1,38 @@
+{
+    "name": "luna-vault",
+    "version": "0.1.0",
+    "private": true,
+    "description": "Luna vault: passwords, API keys and connection data of applications, encrypted (AES-256-GCM, Argon2id, X25519), with an audit log",
+    "license": "MIT",
+    "repository": "github:shibisty/luna-vault",
+    "engines": {
+        "go": ">=1.22"
+    },
+    "dependencies": {
+        "fullstack": "github:shibisty/fullstack.go#^0.1",
+        "fullstack-orm": "github:shibisty/fullstack.go-orm#^0.1",
+        "golang.org/x/crypto": "~0.37.0",
+        "luna-keys": "workspace:^0.1",
+        "migration": "github:shibisty/migration.go#^0.1",
+        "migration-orm": "github:shibisty/migration.go-orm-driver#^0.1",
+        "orm": "github:shibisty/orm.go#^0.2",
+        "orm-postgres": "github:shibisty/orm.go-postgres-driver#^0.1"
+    },
+    "devDependencies": {
+        "fullstack-testing": "github:shibisty/fullstack.go-testing#^0.1"
+    },
+    "build": {
+        "entry": ".",
+        "output": "luna-vault",
+        "ldflags": "-s -w"
+    },
+    "scripts": {
+        "build": "gtr build",
+        "dev": "gtr dev",
+        "migrate": "go run . migrate",
+        "rotate-master": "go run . vault:rotate-master",
+        "routes": "go run . routes:list",
+        "test": "go test ./...",
+        "test:integration": "go test -tags integration ./..."
+    }
+}

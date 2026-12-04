@@ -1,0 +1,693 @@
+openapi: 3.1.0
+info:
+  title: Luna Vault internal API
+  version: 0.1.0
+  summary: Vaults of passwords, API keys and connection data, for luna-dashboard.
+  description: |
+    luna-vault keeps the secrets of applications encrypted (AES-256-GCM; data keys wrapped by a
+    master key or sealed to their members with X25519; passphrases through Argon2id) and logs every
+    reveal and change in an append-only, hash-chained log.
+
+    Only luna-dashboard calls it, after checking that the signed-in developer owns the application in
+    the path. Every request carries:
+
+    - `Authorization: Bearer <VAULT_DASHBOARD_TOKEN>`;
+    - `X-Luna-User`: the developer's id (letters, digits, `_`, `-`; up to 64);
+    - `X-Luna-Client-IP`: the developer's address, for the log (optional);
+    - `X-Vault-Unlock`: the developer's unlock token (from `POST /internal/v1/me/unlock`), where
+      the operation needs one.
+
+    Errors are `{"error": "<message>", "code": "<code>"}`; 422 adds `errors` by field. Codes:
+    `invalid`, `not_found`, `not_set_up`, `already_set_up`, `unlock_required`, `wrong_passphrase`,
+    `locked` (with `locked_until` and `Retry-After`), `forbidden`, `conflict`, `too_many`, `rate`.
+    No answer may be cached (`Cache-Control: no-store`). nginx does not route `/internal/`, and
+    luna-vault has no public host.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://luna-vault:8080
+    description: the service network (compose, Kubernetes)
+security:
+  - serviceToken: []
+tags:
+  - name: developer
+    description: The developer's vault passphrase, unlocks, recovery code and log.
+  - name: vaults
+  - name: secrets
+  - name: audit
+
+paths:
+  /internal/v1/me:
+    parameters:
+      - $ref: "#/components/parameters/User"
+      - $ref: "#/components/parameters/UnlockOptional"
+    get:
+      tags: [developer]
+      summary: The developer's passphrase and unlock
+      operationId: me
+      responses:
+        "200":
+          description: Whether a passphrase is set and whether the unlock token (if sent) is good.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Status" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /internal/v1/me/setup:
+    parameters:
+      - $ref: "#/components/parameters/User"
+    post:
+      tags: [developer]
+      summary: Set the vault passphrase
+      description: Makes the developer's key pair. The answer has the recovery code, shown this once.
+      operationId: setup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [passphrase]
+              properties:
+                passphrase: { type: string, minLength: 12, description: "At least 12 characters, at most 1024 bytes." }
+      responses:
+        "201":
+          description: Set.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecoveryCode" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+
+  /internal/v1/me/unlock:
+    parameters:
+      - $ref: "#/components/parameters/User"
+    post:
+      tags: [developer]
+      summary: Unlock with the passphrase
+      description: |
+        Returns a token good for `VAULT_UNLOCK_TTL` (15 minutes). The dashboard keeps it in an HttpOnly
+        cookie and sends it as `X-Vault-Unlock`. After `VAULT_UNLOCK_ATTEMPTS` (5) wrong passphrases
+        unlocking is locked for `VAULT_UNLOCK_LOCKOUT` (15 minutes).
+      operationId: unlock
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [passphrase]
+              properties:
+                passphrase: { type: string }
+      responses:
+        "200":
+          description: Unlocked.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string, description: "43 characters, base64url." }
+                  expires_at: { type: string, format: date-time }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+
+  /internal/v1/me/lock:
+    parameters:
+      - $ref: "#/components/parameters/User"
+      - $ref: "#/components/parameters/UnlockOptional"
+    post:
+      tags: [developer]
+      summary: Lock (end the unlock of X-Vault-Unlock)
+      operationId: lock
+      responses:
+        "204": { description: Locked. }
+
+  /internal/v1/me/passphrase:
+    parameters:
+      - $ref: "#/components/parameters/User"
+    post:
+      tags: [developer]
+      summary: Change the passphrase
+      operationId: changePassphrase
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [passphrase, new_passphrase]
+              properties:
+                passphrase: { type: string }
+                new_passphrase: { type: string, minLength: 12 }
+      responses:
+        "204": { description: Changed; unlocks in progress stay. }
+        "403": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/Problem" }
+
+  /internal/v1/me/recover:
+    parameters:
+      - $ref: "#/components/parameters/User"
+    post:
+      tags: [developer]
+      summary: Set a new passphrase with the recovery code
+      description: The old recovery code stops working and every unlock ends; the answer has the new code.
+      operationId: recover
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [recovery_code, new_passphrase]
+              properties:
+                recovery_code: { type: string, example: "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY" }
+                new_passphrase: { type: string, minLength: 12 }
+      responses:
+        "200":
+          description: Recovered.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecoveryCode" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/Problem" }
+
+  /internal/v1/me/recovery-code:
+    parameters:
+      - $ref: "#/components/parameters/User"
+      - $ref: "#/components/parameters/Unlock"
+    post:
+      tags: [developer]
+      summary: Replace the recovery code
+      operationId: newRecoveryCode
+      responses:
+        "200":
+          description: The new code (the old one stops working).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecoveryCode" }
+        "403": { $ref: "#/components/responses/Problem" }
+
+  /internal/v1/me/audit:
+    parameters:
+      - $ref: "#/components/parameters/User"
+      - $ref: "#/components/parameters/Before"
+      - $ref: "#/components/parameters/Limit"
+    get:
+      tags: [audit]
+      summary: What the developer did
+      operationId: myAudit
+      responses:
+        "200":
+          description: Newest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditPage" }
+
+  /internal/v1/apps/{app}:
+    parameters:
+      - $ref: "#/components/parameters/AppID"
+      - $ref: "#/components/parameters/User"
+    delete:
+      tags: [vaults]
+      summary: Delete every vault of an application
+      description: For the dashboard, when the application is deleted.
+      operationId: deleteApp
+      responses:
+        "200":
+          description: How many vaults went.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted: { type: integer }
+
+  /internal/v1/apps/{app}/vaults:
+    parameters:
+      - $ref: "#/components/parameters/AppID"
+      - $ref: "#/components/parameters/User"
+    get:
+      tags: [vaults]
+      summary: The application's vaults the developer is a member of
+      operationId: listVaults
+      responses:
+        "200":
+          description: By name.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Vault" } }
+    post:
+      tags: [vaults]
+      summary: Make a vault
+      description: |
+        `server`: the data key is wrapped by the master key (Luna's services may be allowed to read
+        it later); people still need an unlock. `sealed`: the data key is sealed to the members'
+        public keys only: without a member's passphrase nobody reads it, the server included. Needs a
+        passphrase set (409 `not_set_up`).
+      operationId: createVault
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, kind]
+              properties:
+                name: { type: string, maxLength: 100 }
+                kind: { type: string, enum: [server, sealed] }
+      responses:
+        "201":
+          description: Made; the developer is its owner.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Vault" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+
+  /internal/v1/apps/{app}/vaults/{vault}:
+    parameters:
+      - $ref: "#/components/parameters/AppID"
+      - $ref: "#/components/parameters/VaultID"
+      - $ref: "#/components/parameters/User"
+    get:
+      tags: [vaults]
+      summary: A vault
+      operationId: getVault
+      responses:
+        "200":
+          description: The vault.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Vault" }
+        "404": { $ref: "#/components/responses/Problem" }
+    patch:
+      tags: [vaults]
+      summary: Rename a vault (its owner)
+      operationId: renameVault
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 100 }
+      responses:
+        "200":
+          description: Renamed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Vault" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+    delete:
+      tags: [vaults]
+      summary: Delete a vault and its secrets for good (its owner, unlocked)
+      operationId: deleteVault
+      parameters:
+        - $ref: "#/components/parameters/Unlock"
+      responses:
+        "204": { description: Deleted; the log keeps that it was. }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /internal/v1/apps/{app}/vaults/{vault}/audit:
+    parameters:
+      - $ref: "#/components/parameters/AppID"
+      - $ref: "#/components/parameters/VaultID"
+      - $ref: "#/components/parameters/User"
+      - $ref: "#/components/parameters/Before"
+      - $ref: "#/components/parameters/Limit"
+    get:
+      tags: [audit]
+      summary: A vault's log
+      operationId: vaultAudit
+      responses:
+        "200":
+          description: Newest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditPage" }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /internal/v1/apps/{app}/vaults/{vault}/secrets:
+    parameters:
+      - $ref: "#/components/parameters/AppID"
+      - $ref: "#/components/parameters/VaultID"
+      - $ref: "#/components/parameters/User"
+    get:
+      tags: [secrets]
+      summary: A vault's secrets, without fields
+      description: Names, kinds, addresses and tags are not secret, so no unlock is needed.
+      operationId: listSecrets
+      parameters:
+        - name: q
+          in: query
+          description: Searches names, addresses and tags.
+          schema: { type: string }
+      responses:
+        "200":
+          description: By name.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Secret" } }
+        "404": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [secrets]
+      summary: Add a secret (unlocked)
+      operationId: createSecret
+      parameters:
+        - $ref: "#/components/parameters/Unlock"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SecretInput" }
+      responses:
+        "201":
+          description: Added; secret values hidden. `ETag` is its version.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Secret" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+
+  /internal/v1/apps/{app}/vaults/{vault}/secrets/{secret}:
+    parameters:
+      - $ref: "#/components/parameters/AppID"
+      - $ref: "#/components/parameters/VaultID"
+      - $ref: "#/components/parameters/SecretID"
+      - $ref: "#/components/parameters/User"
+      - $ref: "#/components/parameters/Unlock"
+    get:
+      tags: [secrets]
+      summary: A secret with its fields, secret values hidden (unlocked)
+      operationId: getSecret
+      responses:
+        "200":
+          description: The secret; `ETag` is its version.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Secret" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+    put:
+      tags: [secrets]
+      summary: Replace a secret (unlocked)
+      description: |
+        A secret field sent with `"value": null` keeps its value, so a form can save without revealing.
+        `If-Match: "<version>"` answers 412 when the secret moved on. The previous fields become a
+        version (the newest `VAULT_KEEP_VERSIONS`, 10, are kept).
+      operationId: updateSecret
+      parameters:
+        - name: If-Match
+          in: header
+          schema: { type: string, example: '"3"' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SecretInput" }
+      responses:
+        "200":
+          description: Replaced.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Secret" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "412": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+    delete:
+      tags: [secrets]
+      summary: Delete a secret and its versions (unlocked)
+      operationId: deleteSecret
+      responses:
+        "204": { description: Deleted. }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /internal/v1/apps/{app}/vaults/{vault}/secrets/{secret}/reveal:
+    parameters:
+      - $ref: "#/components/parameters/AppID"
+      - $ref: "#/components/parameters/VaultID"
+      - $ref: "#/components/parameters/SecretID"
+      - $ref: "#/components/parameters/User"
+      - $ref: "#/components/parameters/Unlock"
+    post:
+      tags: [secrets]
+      summary: Reveal field values (unlocked, logged)
+      description: At most `VAULT_REVEAL_RATE` (30) a minute per developer; each reveal is logged with its field names.
+      operationId: reveal
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                fields:
+                  type: array
+                  items: { type: string }
+                  description: Field names; none or empty means every secret field.
+      responses:
+        "200":
+          description: The values by field name.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  values: { type: object, additionalProperties: { type: string } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+
+  /internal/v1/apps/{app}/vaults/{vault}/secrets/{secret}/versions:
+    parameters:
+      - $ref: "#/components/parameters/AppID"
+      - $ref: "#/components/parameters/VaultID"
+      - $ref: "#/components/parameters/SecretID"
+      - $ref: "#/components/parameters/User"
+    get:
+      tags: [secrets]
+      summary: A secret's previous versions
+      operationId: listVersions
+      responses:
+        "200":
+          description: Newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        version: { type: integer }
+                        updated_by: { type: string }
+                        updated_at: { type: string, format: date-time }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /internal/v1/apps/{app}/vaults/{vault}/secrets/{secret}/versions/{version}/restore:
+    parameters:
+      - $ref: "#/components/parameters/AppID"
+      - $ref: "#/components/parameters/VaultID"
+      - $ref: "#/components/parameters/SecretID"
+      - $ref: "#/components/parameters/User"
+      - $ref: "#/components/parameters/Unlock"
+      - name: version
+        in: path
+        required: true
+        schema: { type: integer, minimum: 1 }
+    post:
+      tags: [secrets]
+      summary: Make a previous version's fields current (unlocked)
+      operationId: restoreVersion
+      responses:
+        "200":
+          description: A new version with those fields.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Secret" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+
+components:
+  securitySchemes:
+    serviceToken:
+      type: http
+      scheme: bearer
+      description: luna-vault's `VAULT_DASHBOARD_TOKEN` (the dashboard's `LUNA_VAULT_TOKEN`).
+  parameters:
+    AppID:
+      name: app
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    VaultID:
+      name: vault
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    SecretID:
+      name: secret
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    User:
+      name: X-Luna-User
+      in: header
+      required: true
+      description: The signed-in developer's id.
+      schema: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+    Unlock:
+      name: X-Vault-Unlock
+      in: header
+      required: true
+      description: The developer's unlock token.
+      schema: { type: string }
+    UnlockOptional:
+      name: X-Vault-Unlock
+      in: header
+      description: The developer's unlock token, if any.
+      schema: { type: string }
+    Before:
+      name: before
+      in: query
+      description: The `next` of the previous page.
+      schema: { type: integer }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+  responses:
+    Unauthorized:
+      description: Missing or invalid service token.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Problem:
+      description: See `code`.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Invalid:
+      description: The given data was invalid.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - type: object
+                properties:
+                  errors:
+                    type: object
+                    additionalProperties: { type: array, items: { type: string } }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+        code: { type: string }
+        locked_until: { type: string, format: date-time }
+    Status:
+      type: object
+      properties:
+        set_up: { type: boolean }
+        unlocked: { type: boolean }
+        unlocked_until: { type: string, format: date-time }
+        locked_until: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        passphrase_changed_at: { type: string, format: date-time }
+        recovery_code_issued_at: { type: string, format: date-time }
+    RecoveryCode:
+      type: object
+      properties:
+        recovery_code: { type: string, example: "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY" }
+    Vault:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        app_id: { type: string, format: uuid }
+        name: { type: string }
+        kind: { type: string, enum: [server, sealed] }
+        role: { type: string, enum: [owner, editor, viewer] }
+        secrets: { type: integer }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Field:
+      type: object
+      required: [key]
+      properties:
+        key: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9 _.:-]{0,63}$" }
+        value:
+          type: [string, "null"]
+          description: In answers, null for a secret field until revealed. In writes, null keeps a secret field's value.
+          maxLength: 65536
+        secret: { type: boolean }
+    SecretInput:
+      type: object
+      required: [name, kind]
+      properties:
+        name: { type: string, maxLength: 200 }
+        kind: { type: string, enum: [login, api_key, connection, ssh_key, note, custom] }
+        url: { type: string, description: "Not secret; a URL with a user or password is refused." }
+        tags: { type: array, maxItems: 20, items: { type: string, maxLength: 40 } }
+        rotate_after: { type: [string, "null"], format: date-time, description: "When the real credential should be changed." }
+        fields: { type: array, maxItems: 50, items: { $ref: "#/components/schemas/Field" } }
+    Secret:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        vault_id: { type: string, format: uuid }
+        name: { type: string }
+        kind: { type: string }
+        url: { type: string }
+        tags: { type: array, items: { type: string } }
+        version: { type: integer }
+        rotate_after: { type: [string, "null"], format: date-time }
+        created_by: { type: string }
+        updated_by: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        fields: { type: array, items: { $ref: "#/components/schemas/Field" }, description: "Only on one secret." }
+    AuditEntry:
+      type: object
+      properties:
+        id: { type: integer }
+        at: { type: string, format: date-time }
+        actor: { type: string }
+        ip: { type: string }
+        action:
+          type: string
+          enum: [setup, unlock, unlock_failed, lock, passphrase, recover, recovery_code, vault_create, vault_rename, vault_delete,
+                 secret_create, secret_update, secret_delete, secret_restore, reveal, reveal_denied, master_rewrap]
+        app_id: { type: string }
+        vault_id: { type: string }
+        secret_id: { type: string }
+        subject: { type: string, description: "The vault's or secret's name at the time." }
+        fields: { type: array, items: { type: string }, description: "Field names, never values." }
+        ok: { type: boolean }
+        detail: { type: object }
+    AuditPage:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/AuditEntry" } }
+        next: { type: integer, description: "Pass as `before` for the next page." }
